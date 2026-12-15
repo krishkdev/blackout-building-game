@@ -82,3 +82,11 @@ The sparse amber windows remain steady outside a dedicated dark center lane whil
 6. Reach the exit for the green recovery ending. Press Start again only if a judge wants to play.
 
 Before presenting, open the phone remote and the tower at `https://sundai.willsarg.com/curious-seal?view=street`. Turn the host volume up and prevent it from sleeping. The removed desktop preview is not needed; the building is the game board.
+
+### Local verification and timing
+
+Run `python -m unittest` and `python bench_loopback.py`. The benchmark posts 100 blank frames to an ephemeral loopback receiver. It never contacts a display. In one cloud run the median was 0.749 ms and nearest-rank p95 was 4.471 ms. This excludes serial transport, rendering and the physical display.
+
+In standalone mode, GET /api/state includes metrics. input_to_render_ms times the latest accepted movement from server entry through the next render. post_ms times the last HTTP attempt. acknowledged counts 204 responses and failed counts other outcomes. Duplicate frames are suppressed. The synchronous display POST can still stall the game loop for a network timeout. Keep the unauthenticated controller on a trusted LAN.
+
+On Raspberry Pi run deploy/install-pi.sh as a regular user with sudo. The service requires audio and dialout groups. For containers pass the actual serial device with --device and override BLACKOUT_DISPLAY_URL for testing. The image health check probes the controller only. Verify audio, serial reconnect and display acknowledgement separately on site.

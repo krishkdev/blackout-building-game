@@ -161,6 +161,7 @@ class Game:
         self.phase = "idle"
         self.phase_started = time.monotonic()
         self.round_started = None
+        self.pending_input = None
         self.player = START
         self.hunter = HUNTER_START
         self.previous_hunter = HUNTER_START
@@ -179,6 +180,13 @@ class Game:
         self.display_status = "connecting"
         self.controller = "phone swipe"
         self.outcome = None
+        self.metrics = dict(acknowledged=0, failed=0, input_to_render_ms=None, post_ms=None)
+
+    def record_delivery(self, started, status):
+        with self.lock:
+            self.metrics["acknowledged" if status == 204 else "failed"] += 1
+            self.metrics["post_ms"] = round((time.monotonic() - started) * 1000, 3)
+            self.display_status = "live" if status == 204 else "reconnecting"
 
     def start(self):
         with self.lock:
@@ -191,6 +199,7 @@ class Game:
             return True
 
     def reset_world(self):
+        self.pending_input = None
         self.player = START
         self.hunter = HUNTER_START
         self.previous_hunter = HUNTER_START
@@ -228,6 +237,7 @@ class Game:
                 self.blocked_position = target if 1 <= target[0] < ROWS and 0 <= target[1] < COLS else self.player
                 return False
             old_distance = self.distance()
+            self.pending_input = now
             self.player = target
             self.noise = 0.22 if sneak else 1.0
             self.noise_origin = target
@@ -460,6 +470,7 @@ class Game:
         with self.lock:
             now = time.monotonic()
             return {
+                "metrics": self.metrics.copy(),
                 "phase": self.phase,
                 "remaining": round(self.remaining(now), 1),
                 "distance": self.distance(),
@@ -509,17 +520,21 @@ def display_loop():
         with GAME.lock:
             frame = blank() if started < clear_until else GAME.render(started)
             GAME.last_frame = frame
+            if GAME.pending_input is not None and started >= clear_until:
+                GAME.metrics["input_to_render_ms"] = round((time.monotonic() - GAME.pending_input) * 1000, 3)
+                GAME.pending_input = None
         payload = json.dumps(frame, separators=(",", ":")).encode()
         if payload == last_payload:
             time.sleep(max(0, 1 / FPS - (time.monotonic() - started)))
             continue
+        sent_at = time.monotonic()
         try:
-            status, sent_payload = send_display_frame(frame)
-            GAME.display_status = "live" if status == 204 else f"HTTP {status}"
+            status, sent_payload = send_display_frame(frame, timeout=1)
+            GAME.record_delivery(sent_at, status)
             if status == 204:
                 last_payload = sent_payload
         except Exception:
-            GAME.display_status = "reconnecting"
+            GAME.record_delivery(sent_at, None)
         time.sleep(max(0, 1 / FPS - (time.monotonic() - started)))
 
 
@@ -535,6 +550,7 @@ def serial_loop():
         if not devices:
             time.sleep(2)
             continue
+        descriptor = None
         device = devices[0]
         try:
             flag = "-f" if sys.platform == "darwin" else "-F"
@@ -550,6 +566,9 @@ def serial_loop():
                 if not chunk:
                     break
                 buffer += chunk
+                if len(buffer) > 512:
+                    buffer = b""
+                    continue
                 while b"\n" in buffer:
                     line, buffer = buffer.split(b"\n", 1)
                     command = line.decode(errors="ignore").strip().upper()
@@ -558,7 +577,7 @@ def serial_loop():
                             remote_request("api/start", {})
                         else:
                             GAME.start()
-                    else:
+                    elif command in ("U", "D", "L", "R", "SU", "SD", "SL", "SR"):
                         sneak = command.startswith("S")
                         key = command[-1:] if command else ""
                         direction = {"U": "up", "D": "down", "L": "left", "R": "right"}.get(key)
@@ -570,10 +589,8 @@ def serial_loop():
         except Exception:
             pass
         finally:
-            try:
+            if descriptor is not None:
                 os.close(descriptor)
-            except Exception:
-                pass
             GAME.controller = "phone swipe"
         time.sleep(1)
 
@@ -633,10 +650,14 @@ class Handler(BaseHTTPRequestHandler):
         self.send_error(404)
 
     def do_POST(self):
-        length = int(self.headers.get("Content-Length", "0"))
         try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if not 0 <= length <= 4096:
+                raise ValueError
             body = json.loads(self.rfile.read(length) or b"{}")
-        except json.JSONDecodeError:
+            if not isinstance(body, dict) or not isinstance(body.get("direction", ""), str) or type(body.get("sneak", False)) is not bool:
+                raise ValueError
+        except ValueError:
             self.send_json({"ok": False, "error": "invalid JSON"}, 400)
             return
         if self.path == "/api/start":
