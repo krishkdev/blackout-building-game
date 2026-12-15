@@ -304,8 +304,9 @@ class RecordingGame:
     def start(self):
         self.calls.append(("start",))
 
-    def move(self, direction, sneak=False):
+    def move(self, direction, sneak=False, input_at=None):
         self.calls.append(("move", direction, sneak))
+        self.input_at = input_at
 
 
 class SerialLoop(unittest.TestCase):
@@ -384,3 +385,94 @@ class HttpApi(unittest.TestCase):
         self.assertEqual((status, health["ok"], health["mode"]), (200, True, "standalone"))
         self.assertEqual(self.request("/nope")[0], 404)
         self.assertEqual(self.request("/audio/../blackout_game.py")[0], 404)
+
+
+class Latency(unittest.TestCase):
+    def test_percentile_nearest_rank(self):
+        values = list(range(1, 101))
+        self.assertEqual(game.percentile(values, 0.5), 50)
+        self.assertEqual(game.percentile(values, 0.95), 95)
+        self.assertEqual(game.percentile(values, 1.0), 100)
+        self.assertIsNone(game.percentile([], 0.5))
+
+    def test_summary_shape(self):
+        t = game.LatencyTracker()
+        t.record([(1.000, 1.010), (1.050, 1.060)], sent_at=1.070, acked_at=1.100)
+        s = t.summary()
+        self.assertEqual(s["render"]["count"], 2)
+        self.assertAlmostEqual(s["render"]["p50"], 10.0, places=3)
+        self.assertAlmostEqual(s["ack"]["max"], 100.0, places=3)
+        self.assertAlmostEqual(s["send"]["mean"], 45.0, places=3)
+
+    def test_accepted_move_records_input_time(self):
+        g = new_game()
+        self.assertTrue(g.move("down", now=100.2, input_at=100.1))
+        self.assertFalse(g.move("down", now=100.25, input_at=100.24))  # cooldown: not recorded
+        self.assertEqual(g.pending_inputs, [100.1])
+
+
+class FrameDelivery(unittest.TestCase):
+    def setUp(self):
+        self.g = new_game()
+        self.statuses = []
+
+    def send(self, frame):
+        status = self.statuses.pop(0)
+        if isinstance(status, Exception):
+            raise status
+        return status, None
+
+    def test_superseded_frame_passes_inputs_to_newer_frame(self):
+        sender = game.FrameSender(self.g, self.send)
+        now = game.time.monotonic()
+        sender.submit("f1", b"1", [(now - 0.02, now - 0.01)])
+        sender.submit("f2", b"2", [(now - 0.005, now)])
+        self.statuses = [204]
+        self.assertTrue(sender.deliver_one(timeout=0))
+        self.assertEqual(self.g.metrics["superseded"], 1)
+        self.assertEqual(self.g.latency.summary()["ack"]["count"], 2)
+        self.assertFalse(sender.deliver_one(timeout=0))  # mailbox empty
+
+    def test_failed_frame_inputs_are_counted_on_the_retry(self):
+        sender = game.FrameSender(self.g, self.send)
+        now = game.time.monotonic()
+        self.statuses = [OSError("down"), 204]
+        sender.submit("f1", b"1", [(now, now)])
+        sender.deliver_one(timeout=0)
+        self.assertEqual(self.g.latency.summary()["ack"]["count"], 0)
+        self.assertEqual(self.g.display_status, "reconnecting")
+        sender.submit("f2", b"2", [])
+        sender.deliver_one(timeout=0)
+        self.assertEqual(self.g.latency.summary()["ack"]["count"], 1)
+        self.assertEqual((self.g.metrics["failed"], self.g.metrics["acknowledged"]), (1, 1))
+        self.assertEqual(self.g.display_status, "live")
+
+    def test_duplicate_payload_is_not_resent(self):
+        sender = game.FrameSender(self.g, self.send)
+        self.statuses = [204]
+        sender.submit("f", b"same", [])
+        sender.deliver_one(timeout=0)
+        sender.submit("f", b"same", [])
+        sender.deliver_one(timeout=0)  # would IndexError on a second send
+        self.assertEqual(self.g.metrics["duplicates"], 1)
+
+    def test_slow_display_does_not_stall_game_ticks(self):
+        # Before the sender thread, each POST ran inside the game tick, so a
+        # display hanging for its 1 s timeout cut updates to about 1 Hz.
+        import threading
+        ticks = []
+        original = self.g.update
+        self.g.update = lambda now: (ticks.append(now), original(now))
+        stop = threading.Event()
+
+        def hung_display(frame):
+            game.time.sleep(1.0)
+            raise TimeoutError()
+
+        loop = threading.Thread(target=game.display_loop,
+                                kwargs=dict(game=self.g, send=hung_display, stop=stop), daemon=True)
+        loop.start()
+        game.time.sleep(1.5)
+        stop.set()
+        loop.join(2)
+        self.assertGreaterEqual(len(ticks), 8, f"only {len(ticks)} ticks in 1.5 s")

@@ -4,8 +4,9 @@
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from threading import Lock, Thread
+from threading import Condition, Lock, Thread
 import glob
+import itertools
 import json
 import math
 import os
@@ -154,6 +155,55 @@ class Audio:
             self.effects.append(process)
 
 
+def percentile(sorted_values, fraction):
+    """Nearest-rank percentile of an already sorted list."""
+    if not sorted_values:
+        return None
+    rank = max(1, math.ceil(fraction * len(sorted_values)))
+    return sorted_values[rank - 1]
+
+
+class LatencyTracker:
+    """Bounded per-input latency samples, in milliseconds, by pipeline stage.
+
+    render:   input entered the process -> first frame rendered with it
+    send:     input -> HTTP POST of that frame started
+    ack:      input -> display answered 204 for that frame
+    Inputs whose frame was superseded or failed ride along with the next
+    frame, so retries and dropped frames show up as extra latency.
+    """
+
+    STAGES = ("render", "send", "ack")
+
+    def __init__(self, limit=4096):
+        self.lock = Lock()
+        self.samples = {stage: deque(maxlen=limit) for stage in self.STAGES}
+        self.dropped_inputs = 0
+
+    def record(self, inputs, sent_at, acked_at):
+        """inputs: (input_at, rendered_at) pairs carried by one sent frame."""
+        with self.lock:
+            for input_at, rendered_at in inputs:
+                self.samples["render"].append(1000 * (rendered_at - input_at))
+                self.samples["send"].append(1000 * (sent_at - input_at))
+                self.samples["ack"].append(1000 * (acked_at - input_at))
+
+    def summary(self):
+        with self.lock:
+            result = {"unit": "ms", "dropped_inputs": self.dropped_inputs}
+            for stage, values in self.samples.items():
+                ordered = sorted(values)
+                result[stage] = {
+                    "count": len(ordered),
+                    "p50": None if not ordered else round(percentile(ordered, 0.50), 3),
+                    "p95": None if not ordered else round(percentile(ordered, 0.95), 3),
+                    "p99": None if not ordered else round(percentile(ordered, 0.99), 3),
+                    "max": None if not ordered else round(ordered[-1], 3),
+                    "mean": None if not ordered else round(sum(ordered) / len(ordered), 3),
+                }
+            return result
+
+
 class Game:
     def __init__(self):
         self.lock = Lock()
@@ -161,7 +211,7 @@ class Game:
         self.phase = "idle"
         self.phase_started = time.monotonic()
         self.round_started = None
-        self.pending_input = None
+        self.pending_inputs = []
         self.player = START
         self.hunter = HUNTER_START
         self.previous_hunter = HUNTER_START
@@ -180,7 +230,9 @@ class Game:
         self.display_status = "connecting"
         self.controller = "phone swipe"
         self.outcome = None
-        self.metrics = dict(acknowledged=0, failed=0, input_to_render_ms=None, post_ms=None)
+        self.metrics = dict(acknowledged=0, failed=0, input_to_render_ms=None, post_ms=None,
+                            superseded=0, duplicates=0)
+        self.latency = LatencyTracker()
 
     def record_delivery(self, started, status):
         with self.lock:
@@ -199,7 +251,7 @@ class Game:
             return True
 
     def reset_world(self):
-        self.pending_input = None
+        self.pending_inputs = []
         self.player = START
         self.hunter = HUNTER_START
         self.previous_hunter = HUNTER_START
@@ -225,7 +277,9 @@ class Game:
         self.next_heartbeat = now
         self.audio.play("chase.wav", music=True)
 
-    def move(self, direction, sneak=False, now=None):
+    def move(self, direction, sneak=False, now=None, input_at=None):
+        """Apply one step. input_at is when the input entered this process
+        (serial read or HTTP request start); it defaults to now."""
         now = time.monotonic() if now is None else now
         with self.lock:
             if self.phase != "playing" or direction not in DIRECTIONS or now < self.next_player_move:
@@ -242,7 +296,7 @@ class Game:
                 self.blocked_position = target if 1 <= target[0] < ROWS and 0 <= target[1] < COLS else self.player
                 return False
             old_distance = self.distance()
-            self.pending_input = now
+            self.pending_inputs.append(now if input_at is None else input_at)
             self.player = target
             self.noise = 0.22 if sneak else 1.0
             self.noise_origin = target
@@ -475,7 +529,7 @@ class Game:
         with self.lock:
             now = time.monotonic()
             return {
-                "metrics": self.metrics.copy(),
+                "metrics": dict(self.metrics, latency=self.latency.summary()),
                 "phase": self.phase,
                 "remaining": round(self.remaining(now), 1),
                 "distance": self.distance(),
@@ -515,32 +569,96 @@ def remote_request(path, body=None, timeout=5):
         return json.load(response)
 
 
-def display_loop():
+class FrameSender:
+    """Deliver frames on a separate thread so a slow or unreachable display
+    cannot stall the game tick (hunter moves and the round timer).
+
+    The mailbox holds only the newest frame. A frame replaced before it was
+    sent is counted as superseded and its inputs move to the newer frame.
+    """
+
+    def __init__(self, game, send=None):
+        self.game = game
+        self.send = send or (lambda frame: send_display_frame(frame, timeout=1))
+        self.condition = Condition()
+        self.slot = None
+        self.carry = []
+        self.last_payload = None
+
+    def submit(self, frame, payload, inputs):
+        """inputs: (input_at, rendered_at) pairs first rendered into frame."""
+        with self.condition:
+            if self.slot is not None:
+                inputs = self.slot[2] + inputs
+                with self.game.lock:
+                    self.game.metrics["superseded"] += 1
+            self.slot = (frame, payload, inputs)
+            self.condition.notify()
+
+    def deliver_one(self, timeout=None):
+        with self.condition:
+            if self.slot is None and not self.condition.wait_for(lambda: self.slot is not None, timeout):
+                return False
+            frame, payload, inputs = self.slot
+            self.slot = None
+        inputs = self.carry + inputs
+        self.carry = []
+        if payload == self.last_payload:
+            # The display already shows exactly this frame, so any input in it
+            # is visible as of the earlier acknowledgement; no new sample.
+            with self.game.lock:
+                self.game.metrics["duplicates"] += 1
+            return True
+        sent_at = time.monotonic()
+        try:
+            status, _ = self.send(frame)
+        except Exception:
+            status = None
+        self.game.record_delivery(sent_at, status)
+        if status == 204:
+            self.last_payload = payload
+            self.game.latency.record(inputs, sent_at, time.monotonic())
+        else:
+            # Keep at most a few seconds of unsent inputs during an outage.
+            self.carry = inputs[-64:]
+            with self.game.latency.lock:
+                self.game.latency.dropped_inputs += len(inputs) - len(self.carry)
+        return True
+
+    def run(self, stop=None):
+        while stop is None or not stop.is_set():
+            self.deliver_one(timeout=0.25)
+
+
+def display_loop(game=None, send=None, stop=None, fps=None):
+    game = game or GAME
+    period = 1 / (fps or FPS)
+    sender = FrameSender(game, send)
+    Thread(target=sender.run, args=(stop,), daemon=True).start()
     # Clear any frame left behind by an older run before showing attract mode.
     clear_until = time.monotonic() + 0.5
     last_payload = None
-    while True:
+    for tick in itertools.count():
+        if stop is not None and stop.is_set():
+            return sender
         started = time.monotonic()
-        GAME.update(started)
-        with GAME.lock:
-            frame = blank() if started < clear_until else GAME.render(started)
-            GAME.last_frame = frame
-            if GAME.pending_input is not None and started >= clear_until:
-                GAME.metrics["input_to_render_ms"] = round((time.monotonic() - GAME.pending_input) * 1000, 3)
-                GAME.pending_input = None
+        game.update(started)
+        with game.lock:
+            clearing = started < clear_until
+            frame = blank() if clearing else game.render(started)
+            game.last_frame = frame
+            rendered_at = time.monotonic()
+            inputs = [] if clearing else [(at, rendered_at) for at in game.pending_inputs]
+            if not clearing:
+                game.pending_inputs = []
+            if inputs:
+                game.metrics["input_to_render_ms"] = round((rendered_at - inputs[-1][0]) * 1000, 3)
         payload = json.dumps(frame, separators=(",", ":")).encode()
-        if payload == last_payload:
-            time.sleep(max(0, 1 / FPS - (time.monotonic() - started)))
-            continue
-        sent_at = time.monotonic()
-        try:
-            status, sent_payload = send_display_frame(frame, timeout=1)
-            GAME.record_delivery(sent_at, status)
-            if status == 204:
-                last_payload = sent_payload
-        except Exception:
-            GAME.record_delivery(sent_at, None)
-        time.sleep(max(0, 1 / FPS - (time.monotonic() - started)))
+        # Resend an unchanged frame only if it never reached the display.
+        if payload != last_payload or inputs or sender.last_payload != payload:
+            sender.submit(frame, payload, inputs)
+            last_payload = payload
+        time.sleep(max(0, period - (time.monotonic() - started)))
 
 
 SERIAL_MAX_LINE = 512
@@ -595,7 +713,7 @@ class SerialLineBuffer:
         return commands
 
 
-def dispatch_serial_command(command, game=None):
+def dispatch_serial_command(command, game=None, input_at=None):
     """Apply a parsed command locally or forward it to the remote game.
 
     A failed remote call is reported and dropped; it must not tear down the
@@ -613,7 +731,7 @@ def dispatch_serial_command(command, game=None):
             if REMOTE_GAME_URL:
                 remote_request("api/move", {"direction": direction, "sneak": sneak})
             else:
-                game.move(direction, sneak)
+                game.move(direction, sneak, input_at=input_at)
     except Exception as error:
         print(f"serial command {command!r} not delivered: {error}", flush=True)
         return False
@@ -646,10 +764,11 @@ def serial_loop():
                 if not ready:
                     continue
                 chunk = os.read(descriptor, 256)
+                read_at = time.monotonic()
                 if not chunk:
                     break
                 for command in lines.feed(chunk):
-                    dispatch_serial_command(command)
+                    dispatch_serial_command(command, input_at=read_at)
         except Exception as error:
             print(f"serial controller {device} lost: {error}", flush=True)
         finally:
@@ -717,6 +836,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_error(404)
 
     def do_POST(self):
+        received_at = time.monotonic()
         try:
             length = int(self.headers.get("Content-Length", "0"))
             if not 0 <= length <= 4096:
@@ -744,7 +864,7 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_json({"ok": False, "error": "Maritime unavailable"}, 502)
             else:
                 GAME.controller = "phone swipe"
-                self.send_json({"ok": GAME.move(body.get("direction", ""), bool(body.get("sneak")))})
+                self.send_json({"ok": GAME.move(body.get("direction", ""), bool(body.get("sneak")), input_at=received_at)})
         else:
             self.send_error(404)
 
