@@ -225,10 +225,15 @@ class Game:
         self.next_heartbeat = now
         self.audio.play("chase.wav", music=True)
 
-    def move(self, direction, sneak=False):
-        now = time.monotonic()
+    def move(self, direction, sneak=False, now=None):
+        now = time.monotonic() if now is None else now
         with self.lock:
             if self.phase != "playing" or direction not in DIRECTIONS or now < self.next_player_move:
+                return False
+            # The display loop only checks the timer once per frame, so a move
+            # that arrives after the 20 seconds expired must not still win.
+            if self.remaining(now) <= 0:
+                self.finish("timeout", now)
                 return False
             dr, dc = DIRECTIONS[direction]
             target = (self.player[0] + dr, self.player[1] + dc)
@@ -264,7 +269,7 @@ class Game:
         return abs(self.player[0] - self.hunter[0]) + abs(self.player[1] - self.hunter[1])
 
     def remaining(self, now=None):
-        now = now or time.monotonic()
+        now = time.monotonic() if now is None else now
         return ROUND_SECONDS if self.round_started is None else max(0.0, ROUND_SECONDS - (now - self.round_started))
 
     def check_outcome(self, now):
@@ -538,6 +543,83 @@ def display_loop():
         time.sleep(max(0, 1 / FPS - (time.monotonic() - started)))
 
 
+SERIAL_MAX_LINE = 512
+SERIAL_MOVES = {"U": "up", "D": "down", "L": "left", "R": "right"}
+
+
+def parse_serial_command(line):
+    """Map one serial line to ("start",), ("move", direction, sneak) or None."""
+    command = line.decode("ascii", errors="ignore").strip().upper()
+    if command == "START":
+        return ("start",)
+    if command in SERIAL_MOVES:
+        return ("move", SERIAL_MOVES[command], False)
+    if len(command) == 2 and command[0] == "S" and command[1] in SERIAL_MOVES:
+        return ("move", SERIAL_MOVES[command[1]], True)
+    return None
+
+
+class SerialLineBuffer:
+    """Reassemble newline-terminated commands from arbitrary read chunks.
+
+    Complete lines are always parsed before the leftover is bounded, so a
+    long run of noise cannot cause valid commands in the same chunk to be
+    dropped. An over-long partial line is discarded together with the rest
+    of that line, up to the next newline.
+    """
+
+    def __init__(self, max_line=SERIAL_MAX_LINE):
+        self.max_line = max_line
+        self.pending = b""
+        self.discarding = False
+        self.malformed = 0
+
+    def feed(self, chunk):
+        commands = []
+        data = self.pending + chunk
+        *lines, self.pending = data.split(b"\n")
+        for line in lines:
+            if self.discarding:
+                self.discarding = False
+                continue
+            command = parse_serial_command(line)
+            if command is None:
+                if line.strip():
+                    self.malformed += 1
+            else:
+                commands.append(command)
+        if len(self.pending) > self.max_line:
+            self.pending = b""
+            self.discarding = True
+            self.malformed += 1
+        return commands
+
+
+def dispatch_serial_command(command, game=None):
+    """Apply a parsed command locally or forward it to the remote game.
+
+    A failed remote call is reported and dropped; it must not tear down the
+    serial connection, which would also lose the following commands.
+    """
+    game = game or GAME
+    try:
+        if command[0] == "start":
+            if REMOTE_GAME_URL:
+                remote_request("api/start", {})
+            else:
+                game.start()
+        else:
+            _, direction, sneak = command
+            if REMOTE_GAME_URL:
+                remote_request("api/move", {"direction": direction, "sneak": sneak})
+            else:
+                game.move(direction, sneak)
+    except Exception as error:
+        print(f"serial command {command!r} not delivered: {error}", flush=True)
+        return False
+    return True
+
+
 def serial_loop():
     """Read START/U/D/L/R and SU/SD/SL/SR from an Arduino without pyserial."""
     while True:
@@ -557,7 +639,8 @@ def serial_loop():
             subprocess.run(["stty", flag, device, "115200", "raw", "-echo"], check=True, capture_output=True)
             descriptor = os.open(device, os.O_RDONLY | os.O_NONBLOCK)
             GAME.controller = Path(device).name
-            buffer = b""
+            print(f"serial controller connected: {device}", flush=True)
+            lines = SerialLineBuffer()
             while True:
                 ready, _, _ = select.select([descriptor], [], [], 0.3)
                 if not ready:
@@ -565,32 +648,16 @@ def serial_loop():
                 chunk = os.read(descriptor, 256)
                 if not chunk:
                     break
-                buffer += chunk
-                if len(buffer) > 512:
-                    buffer = b""
-                    continue
-                while b"\n" in buffer:
-                    line, buffer = buffer.split(b"\n", 1)
-                    command = line.decode(errors="ignore").strip().upper()
-                    if command == "START":
-                        if REMOTE_GAME_URL:
-                            remote_request("api/start", {})
-                        else:
-                            GAME.start()
-                    elif command in ("U", "D", "L", "R", "SU", "SD", "SL", "SR"):
-                        sneak = command.startswith("S")
-                        key = command[-1:] if command else ""
-                        direction = {"U": "up", "D": "down", "L": "left", "R": "right"}.get(key)
-                        if direction:
-                            if REMOTE_GAME_URL:
-                                remote_request("api/move", {"direction": direction, "sneak": sneak})
-                            else:
-                                GAME.move(direction, sneak)
-        except Exception:
-            pass
+                for command in lines.feed(chunk):
+                    dispatch_serial_command(command)
+        except Exception as error:
+            print(f"serial controller {device} lost: {error}", flush=True)
         finally:
             if descriptor is not None:
-                os.close(descriptor)
+                try:
+                    os.close(descriptor)
+                except OSError:
+                    pass
             GAME.controller = "phone swipe"
         time.sleep(1)
 
