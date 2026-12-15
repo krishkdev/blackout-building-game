@@ -34,3 +34,149 @@ class Mechanics(unittest.TestCase):
             self.g.record_delivery(1, 204)
         metrics = self.g.snapshot()["metrics"]
         self.assertEqual((metrics["failed"], metrics["acknowledged"], metrics["post_ms"]), (1, 1, 250))
+
+
+def new_game(round_start=100.0):
+    """A Game with audio stubbed out and a round started at a fixed clock."""
+    g = game.Game()
+    g.audio = Mock()
+    g.begin_round(round_start)
+    return g
+
+
+def step_toward(g, target):
+    return next(k for k, (r, c) in game.DIRECTIONS.items()
+                if (g.player[0] + r, g.player[1] + c) == target)
+
+
+class DeterministicMechanics(unittest.TestCase):
+    """Drive the game with an injected clock so no test depends on wall time."""
+
+    def test_wall_rejects_move_and_marks_blocked_cell(self):
+        g = new_game()
+        g.player = (3, 1)  # (2, 1) is a wall
+        self.assertIn((2, 1), game.WALLS)
+        self.assertFalse(g.move("up", now=100.5))
+        self.assertEqual(g.player, (3, 1))
+        self.assertEqual(g.blocked_position, (2, 1))
+
+    def test_off_board_move_is_rejected(self):
+        g = new_game()
+        self.assertFalse(g.move("left", now=100.5))  # START is column 0
+        self.assertFalse(g.move("up", now=100.5))    # row 0 is the timer row
+        self.assertEqual(g.player, game.START)
+
+    def test_unknown_direction_is_rejected(self):
+        g = new_game()
+        self.assertFalse(g.move("diagonal", now=100.5))
+        self.assertFalse(g.move("", now=100.5))
+
+    def test_cooldowns_for_sprint_and_sneak(self):
+        g = new_game()
+        self.assertTrue(g.move("down", now=100.0))
+        self.assertFalse(g.move("down", now=100.15))   # sprint cooldown 0.16 s
+        self.assertTrue(g.move("down", sneak=True, now=100.16))
+        self.assertFalse(g.move("down", now=100.67))   # sneak cooldown 0.52 s
+        self.assertTrue(g.move("up", now=100.68))
+
+    def test_sprint_pulls_hunter_forward_and_sneak_resets_streak(self):
+        g = new_game()
+        before = g.next_hunter_move
+        t = 100.0
+        path = [("down", False), ("up", False)] * 2  # four sprints, no streak bonus yet
+        for direction, sneak in path:
+            self.assertTrue(g.move(direction, sneak, now=t))
+            t += 0.2
+        self.assertAlmostEqual(g.next_hunter_move, before - 0.4)
+        self.assertEqual(g.hunter, game.HUNTER_START)
+        self.assertTrue(g.move("down", True, now=t))
+        self.assertEqual(g.sprint_streak, 0)
+
+    def test_fifth_sprint_gives_hunter_a_bonus_step(self):
+        g = new_game()
+        t = 100.0
+        for direction in ("down", "up", "down", "up", "down"):
+            self.assertTrue(g.move(direction, now=t))
+            t += 0.2
+        self.assertNotEqual(g.hunter, game.HUNTER_START)
+        self.assertIn(game.HUNTER_START, g.consumed)
+
+    def test_move_after_round_expiry_cannot_win(self):
+        # Regression: before the fix a move up to one frame (125 ms) after the
+        # timer expired was accepted and could reach the exit for a win.
+        g = new_game()
+        g.player = (15, 8)
+        self.assertFalse(g.move("down", now=100.0 + game.ROUND_SECONDS + 0.05))
+        self.assertEqual(g.phase, "timeout")
+        self.assertEqual(g.player, (15, 8))
+
+    def test_move_just_before_expiry_can_still_win(self):
+        g = new_game()
+        g.player = (15, 8)
+        self.assertTrue(g.move("down", now=100.0 + game.ROUND_SECONDS - 0.01))
+        self.assertEqual(g.phase, "won")
+
+    def test_remaining_with_zero_clock(self):
+        g = new_game(round_start=0.0)
+        self.assertEqual(g.remaining(0.0), game.ROUND_SECONDS)
+        self.assertEqual(g.remaining(5.0), game.ROUND_SECONDS - 5.0)
+
+    def test_full_phase_cycle(self):
+        g = game.Game()
+        g.audio = Mock()
+        with patch.object(game.time, "monotonic", return_value=0.0):
+            self.assertTrue(g.start())
+        self.assertEqual(g.phase, "prologue")
+        self.assertFalse(g.start())  # cannot restart mid-sequence
+        g.update(4.0)
+        self.assertEqual(g.phase, "prologue")
+        g.update(4.1)
+        self.assertEqual(g.phase, "ready")
+        g.update(7.1)
+        self.assertEqual(g.phase, "playing")
+        self.assertEqual(g.round_started, 7.1)
+        g.hunter = (10, 4)  # far away so the hunter cannot catch the player in time
+        g.next_hunter_move = float("inf")
+        g.update(7.1 + game.ROUND_SECONDS)
+        self.assertEqual(g.phase, "timeout")
+        g.update(7.1 + game.ROUND_SECONDS + 4.4)
+        self.assertEqual(g.phase, "timeout")
+        g.update(7.1 + game.ROUND_SECONDS + 4.5)
+        self.assertEqual(g.phase, "idle")
+        self.assertEqual(g.player, game.START)
+        self.assertIsNone(g.outcome)
+
+    def test_hunter_catches_idle_player(self):
+        g = new_game()
+        t = 100.0
+        while g.phase == "playing" and t < 100.0 + game.ROUND_SECONDS:
+            t += 1 / game.FPS
+            g.update(t)
+        self.assertEqual(g.phase, "caught")
+        self.assertEqual(g.hunter, game.START)
+
+    def test_same_inputs_give_same_states(self):
+        def play():
+            g = new_game()
+            t, trace = 100.0, []
+            for i in range(160):
+                t += 1 / game.FPS
+                if i % 3 == 0:
+                    g.move(("down", "right", "up", "left")[i % 4], sneak=i % 7 == 0, now=t)
+                g.update(t)
+                trace.append((g.phase, g.player, g.hunter, round(g.noise, 6)))
+            return trace
+        self.assertEqual(play(), play())
+
+    def test_render_shapes_in_every_phase(self):
+        g = new_game()
+        for phase in ("idle", "prologue", "ready", "playing", "won", "caught", "timeout"):
+            g.phase = phase
+            g.phase_started = 100.0
+            frame = g.render(101.0)
+            self.assertEqual(len(frame), game.ROWS)
+            for row in frame:
+                self.assertEqual(len(row), game.COLS)
+                for pixel in row:
+                    self.assertEqual(len(pixel), 3)
+                    self.assertTrue(all(0 <= v <= 255 and isinstance(v, int) for v in pixel), (phase, pixel))

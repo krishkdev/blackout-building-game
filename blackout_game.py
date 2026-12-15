@@ -225,10 +225,15 @@ class Game:
         self.next_heartbeat = now
         self.audio.play("chase.wav", music=True)
 
-    def move(self, direction, sneak=False):
-        now = time.monotonic()
+    def move(self, direction, sneak=False, now=None):
+        now = time.monotonic() if now is None else now
         with self.lock:
             if self.phase != "playing" or direction not in DIRECTIONS or now < self.next_player_move:
+                return False
+            # The display loop only checks the timer once per frame, so a move
+            # that arrives after the 20 seconds expired must not still win.
+            if self.remaining(now) <= 0:
+                self.finish("timeout", now)
                 return False
             dr, dc = DIRECTIONS[direction]
             target = (self.player[0] + dr, self.player[1] + dc)
@@ -264,7 +269,7 @@ class Game:
         return abs(self.player[0] - self.hunter[0]) + abs(self.player[1] - self.hunter[1])
 
     def remaining(self, now=None):
-        now = now or time.monotonic()
+        now = time.monotonic() if now is None else now
         return ROUND_SECONDS if self.round_started is None else max(0.0, ROUND_SECONDS - (now - self.round_started))
 
     def check_outcome(self, now):
