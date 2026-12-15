@@ -1,6 +1,21 @@
-# Blackout Demo
+# Blackout — Building-scale interactive game
 
 Blackout is a 20-second building-scale survival game. The 17×9 tower is the game board, with the top row reserved for the power countdown.
+
+## Engineering architecture
+
+```mermaid
+flowchart LR
+    A[Phone browser] --> B[Python game server]
+    C[Arduino joystick] --> D[Serial bridge]
+    D --> B
+    B --> E[17 x 9 facade simulator]
+    B --> F[Audio and controller feedback]
+```
+
+The project combines a physical joystick, browser controls, a Python game loop and a remote building display. It supports a headless Raspberry Pi installation and a containerized deployment. The simulator is an external service; its availability is required for the building display.
+
+**Validation:** The 17 × 9 display and 20-second game are design parameters, not performance benchmarks. Input-to-display latency and dropped-frame rates have not been measured in this documentation.
 
 ## Run
 
