@@ -12,6 +12,7 @@ import os
 import random
 import select
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -685,7 +686,14 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
+def stop_on_sigterm(signum, frame):
+    # systemd and docker stop with SIGTERM. Without this the process dies
+    # before the finally block below clears the building.
+    raise KeyboardInterrupt
+
+
 def main():
+    signal.signal(signal.SIGTERM, stop_on_sigterm)
     if not REMOTE_GAME_URL:
         Thread(target=display_loop, daemon=True).start()
     Thread(target=serial_loop, daemon=True).start()
