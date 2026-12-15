@@ -331,3 +331,56 @@ class SerialLoop(unittest.TestCase):
             port.run(fake)
         self.assertEqual(port.opened, 1)
         self.assertEqual(remote.call_count, 2)
+
+
+class HttpApi(unittest.TestCase):
+    """Exercise the real request handler on an ephemeral loopback port."""
+
+    def setUp(self):
+        import threading
+        self.g = new_game(round_start=game.time.monotonic())
+        self.patch = patch.object(game, "GAME", self.g)
+        self.patch.start()
+        self.server = game.ThreadingHTTPServer(("127.0.0.1", 0), game.Handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.base = f"http://127.0.0.1:{self.server.server_port}"
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.patch.stop()
+
+    def request(self, path, body=None, raw=None, headers=None):
+        import json
+        import urllib.error
+        import urllib.request
+        data = raw if raw is not None else (None if body is None else json.dumps(body).encode())
+        req = urllib.request.Request(self.base + path, data=data, headers=headers or {},
+                                     method="GET" if data is None else "POST")
+        try:
+            with urllib.request.urlopen(req, timeout=5) as response:
+                return response.status, json.load(response)
+        except urllib.error.HTTPError as error:
+            return error.code, None
+
+    def test_move_and_state(self):
+        self.assertEqual(self.request("/api/move", {"direction": "down"}), (200, {"ok": True}))
+        status, state = self.request("/api/state")
+        self.assertEqual(status, 200)
+        self.assertEqual(state["phase"], "playing")
+        self.assertEqual(len(state["frame"]), game.ROWS)
+        self.assertIn("metrics", state)
+
+    def test_invalid_bodies_are_rejected(self):
+        for raw in (b"not json", b"[1,2]", b'{"direction": 5}', b'{"direction":"up","sneak":"yes"}'):
+            self.assertEqual(self.request("/api/move", raw=raw)[0], 400, raw)
+        self.assertEqual(self.g.player, game.START)
+
+    def test_oversized_body_is_rejected(self):
+        self.assertEqual(self.request("/api/move", raw=b"{}" + b" " * 5000)[0], 400)
+
+    def test_health_and_unknown_paths(self):
+        status, health = self.request("/health")
+        self.assertEqual((status, health["ok"], health["mode"]), (200, True, "standalone"))
+        self.assertEqual(self.request("/nope")[0], 404)
+        self.assertEqual(self.request("/audio/../blackout_game.py")[0], 404)
