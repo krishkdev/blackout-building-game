@@ -87,6 +87,10 @@ Before presenting, open the phone remote and the tower at `https://sundai.willsa
 
 Run `python -m unittest` and `python bench_loopback.py`. The benchmark posts 100 blank frames to an ephemeral loopback receiver. It never contacts a display. In one cloud run the median was 0.749 ms and nearest-rank p95 was 4.471 ms. This excludes serial transport, rendering and the physical display.
 
-In standalone mode, GET /api/state includes metrics. input_to_render_ms times the latest accepted movement from server entry through the next render. post_ms times the last HTTP attempt. acknowledged counts 204 responses and failed counts other outcomes. Duplicate frames are suppressed. The synchronous display POST can still stall the game loop for a network timeout. Keep the unauthenticated controller on a trusted LAN.
+In standalone mode, GET /api/state includes metrics. input_to_render_ms times the latest accepted movement from server entry through the next render. post_ms times the last HTTP attempt. acknowledged counts 204 responses and failed counts other outcomes. Duplicate frames are suppressed. Frames are POSTed by a separate sender thread holding only the newest frame, so a slow display no longer stalls the game tick; replaced frames are counted as superseded. Keep the unauthenticated controller on a trusted LAN.
+
+metrics.latency in /api/state reports per-input p50, p95, p99, max and mean in milliseconds for three stages: input to render, input to POST start, and input to 204 acknowledgement. An input's clock starts when the serial line is read or when POST /api/move begins, so USB, phone and Wi-Fi time are excluded.
+
+`python bench_input_latency.py --display-delay-ms 0 --display-delay-ms 300 --out latency-summary.json` drives the real display loop, serial parser and HTTP handler with simulated input against a loopback receiver and writes a JSON summary marked simulated-local. It freezes the hunter and timer to keep one round alive. Its numbers describe the host it ran on, not the building.
 
 On Raspberry Pi run deploy/install-pi.sh as a regular user with sudo. The service requires audio and dialout groups. For containers pass the actual serial device with --device and override BLACKOUT_DISPLAY_URL for testing. The image health check probes the controller only. Verify audio, serial reconnect and display acknowledgement separately on site.
