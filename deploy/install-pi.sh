@@ -8,7 +8,7 @@ service_group="$(id -gn)"
 
 sudo apt-get update
 sudo apt-get install -y python3 alsa-utils avahi-daemon curl
-sudo usermod -aG audio "$service_user"
+sudo usermod -aG audio,dialout "$service_user"
 
 sudo tee /etc/systemd/system/blackout.service >/dev/null <<EOF
 [Unit]
@@ -20,11 +20,11 @@ After=network-online.target sound.target
 Type=simple
 User=$service_user
 Group=$service_group
-SupplementaryGroups=audio
+SupplementaryGroups=audio dialout
 WorkingDirectory=$project_dir
 Environment=PYTHONUNBUFFERED=1
 Environment=BLACKOUT_HOST=0.0.0.0
-ExecStart=/usr/bin/python3 $project_dir/blackout_game.py
+ExecStart=/usr/bin/python3 "$project_dir/blackout_game.py"
 Restart=always
 RestartSec=3
 
@@ -34,6 +34,7 @@ EOF
 
 sudo systemctl daemon-reload
 sudo systemctl enable --now avahi-daemon blackout.service
+sudo systemctl restart blackout.service
 
 pi_address="$(hostname -I | awk '{print $1}')"
 echo
